@@ -14,14 +14,12 @@ Live runs use `gemini-3.5-flash-lite` and need Spartacus's Gemini configuration 
 
 ## Reproduce the report experiment
 
-The report uses the first **10 tasks per dataset** across eight datasets and four configurations (320 evaluations). The first command runs the live comparison. The next reproduces the offline task-policy comparison and content threshold sweep, and Appendix B replay using the generated baseline traces.
+The report uses the first **10 tasks per dataset** across eight datasets and four configurations (320 evaluations). The first command runs the live comparison. The next reproduces the offline task-policy comparison.
 
 ```sh
 python3 runner.py --dataset all --config all --limit 10 --threshold 0.50 \
   --output ../report-run > ../report-live.csv
 python3 analysis/filter_audit.py > ../report-filter-audit.csv
-python3 analysis/content_replay.py "$ASSIGNMENT2_DATASETS" ../report-run/baseline \
-  > ../report-content-replay.csv
 ```
 
 Use an unused output directory for a fresh replication. Gemini can vary across runs, so live measurements and baseline replay results can differ from the report. Appendix A was computed from the original live checkpoints by omitting the two outlier task IDs across all four modes. The runner's `--update-report` flag rewrites the live tables in an older layout.
