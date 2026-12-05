@@ -9,16 +9,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 
-from spartacus import provider
-from spartacus.harness import Harness
-from spartacus.tools import core_tools
-
 from content import render
-from policy import DEFAULT_THRESHOLD, TaskPolicy, compact_id, history_answer
+from minhash import signature
+from policy import DEFAULT_THRESHOLD, TaskPolicy, compact_id, history_answer, identity, search_text
 
 DATASETS = ("tickets", "bugs", "docs", "citations", "hosts", "configs", "revisions", "logs")
 CONFIGS = ("baseline", "task", "content", "both")
@@ -88,6 +85,9 @@ def verify(ds, tid, answer_path):
 
 
 def run_agent(work, row, compress, trace):
+    from spartacus import provider
+    from spartacus.harness import Harness
+
     complete = provider.complete
     failures = []
 
@@ -209,6 +209,8 @@ def audit(ds, tasks, threshold):
                 passes += verify(ds, task["tid"], answer)
     raw = sent = folded = 0
     if tasks and "scenario" in tasks[0]:
+        from spartacus.tools import core_tools
+
         scenario = scenario_for(ds, tasks[0])
         read = next(tool for tool in core_tools(str(scenario)) if tool.name == "read_file")
         results = [dict(role="tool", name="read_file",
@@ -220,6 +222,59 @@ def audit(ds, tasks, threshold):
     return dict(dataset=ds.name, tasks=len(tasks), hits=hits, verified=passes,
                 build_s=round(build, 4), lookup_s=round(lookup, 4),
                 folds=folded, raw_chars=raw, sent_chars=sent)
+
+
+def filter_audit(ds, tasks):
+    """Compare task-reuse rules against the same initial history."""
+    policy = make_policy(ds, DEFAULT_THRESHOLD)
+    counts = {(threshold, rule): [0, 0]
+              for threshold in (0.50, 0.75, 0.90)
+              for rule in ("score", "identity", "full")}
+    with TemporaryDirectory() as work:
+        output = Path(work) / "answer.json"
+        for task in tasks:
+            ranked = policy.index.ranked(signature(search_text(task)))
+            guard = identity(ds.name, task)
+            verdicts = {}
+            for threshold in (0.50, 0.75, 0.90):
+                eligible = [key for score, key in ranked if score >= threshold]
+                guarded = [key for key in eligible
+                           if guard is not None and policy.records[key][0] == guard]
+                policy.threshold = threshold
+                deployed = policy.lookup(task)
+                for rule, key in (("score", next(iter(eligible), None)),
+                                  ("identity", next(iter(guarded), None)),
+                                  ("full", deployed[0] if deployed else None)):
+                    if key is None:
+                        continue
+                    if key not in verdicts:
+                        save(output, policy.records[key][1])
+                        verdicts[key] = verify(ds, task["tid"], output)
+                    tally = counts[threshold, rule]
+                    tally[0] += 1
+                    tally[1] += verdicts[key]
+    return [dict(dataset=ds.name, threshold=threshold, rule=rule,
+                 accepted=accepted, passed=passed)
+            for (threshold, rule), (accepted, passed) in counts.items()]
+
+
+def write_csv(stream, rows):
+    writer = csv.DictWriter(stream, fieldnames=rows[0])
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+def save_csv(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                            dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            write_csv(stream, rows)
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def summary(rows):
@@ -283,11 +338,15 @@ def main():
     parser.add_argument("--dataset", choices=(*DATASETS, "code", "threads", "all"), default="all")
     parser.add_argument("--config", choices=(*CONFIGS, "all"), default="all")
     parser.add_argument("--limit", type=int, help="first N tasks by stream sequence, per dataset")
-    parser.add_argument("--output", type=Path, default=PROJECT.parent / "minhash-results-v2")
+    parser.add_argument("--output", type=Path, default=PROJECT / "results",
+                        help="directory for CSV reports, checkpoints, and traces (default: results/)")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
-    parser.add_argument("--update-report", action="store_true",
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--update-report", action="store_true",
                         help="embed a complete existing live matrix into report.tex without API calls")
-    parser.add_argument("--audit", action="store_true", help="run offline diagnostics only")
+    action.add_argument("--audit", action="store_true", help="run offline diagnostics only")
+    action.add_argument("--filter-audit", action="store_true",
+                        help="run only the fixed-history filter comparison without API calls")
     args = parser.parse_args()
     if args.datasets_dir is None:
         parser.error("Set ASSIGNMENT2_DATASETS or pass --datasets-dir.")
@@ -296,9 +355,15 @@ def main():
     root = args.datasets_dir.expanduser().resolve()
     datasets = DATASETS if args.dataset == "all" else (args.dataset,)
     modes = CONFIGS if args.config == "all" else (args.config,)
-    if args.update_report and (args.audit or args.config != "all" or args.dataset != "all"):
+    if args.update_report and (args.config != "all" or args.dataset != "all"):
         parser.error("--update-report requires all eight datasets and four configurations.")
+    if args.filter_audit and args.dataset != "all" and args.dataset not in DATASETS:
+        parser.error("--filter-audit supports the eight study datasets.")
+    if not (args.audit or args.filter_audit):
+        from spartacus import provider
+
     summaries = []
+    filter_rows = []
     matrix = {}
     for name in datasets:
         ds = root / name
@@ -307,6 +372,10 @@ def main():
         tasks = tasks_for(ds)[:args.limit]
         if not tasks:
             parser.error(f"No incoming tasks found in {ds}.")
+        if name in DATASETS and not (args.audit or args.update_report):
+            filter_rows.extend(filter_audit(ds, tasks[:10] if args.limit is None else tasks))
+        if args.filter_audit:
+            continue
         if args.audit:
             summaries.append(audit(ds, tasks, args.threshold))
             continue
@@ -329,9 +398,11 @@ def main():
                 summaries.append(summary(experiment(ds, mode, args, tasks, meta)))
     if args.update_report:
         update_report(matrix)
-    writer = csv.DictWriter(sys.stdout, fieldnames=summaries[0])
-    writer.writeheader()
-    writer.writerows(summaries)
+    if filter_rows:
+        save_csv(args.output / "report-filter-audit.csv", filter_rows)
+    if summaries and not (args.audit or args.update_report):
+        save_csv(args.output / "report-live.csv", summaries)
+    write_csv(sys.stdout, filter_rows if args.filter_audit else summaries)
 
 
 if __name__ == "__main__":
